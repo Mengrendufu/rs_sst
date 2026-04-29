@@ -2,5 +2,8 @@
 name = "rs_sst"
 version = "0.1.0"
 edition = "2024"
+description = "Minimal no_std SST-style active object primitives."
+license = "WTFPL"
+readme = "README.md"
 
 [dependencies]
