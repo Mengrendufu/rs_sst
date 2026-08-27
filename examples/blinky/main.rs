@@ -14,6 +14,11 @@ use port::StdPort;
 use rs_sst::{SST_Bsp, SST_Kernel};
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("{info}");
+        std::process::abort();
+    }));
+
     StdBsp::init();
 
     let sched = StdPort::scheduler();

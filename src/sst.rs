@@ -3,18 +3,23 @@
 //============================================================================
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use crate::evt::EvtRef;
+use crate::evt::{EvtRef, SST_EvtRecycle};
 
 pub type Prio = u8;
 
 /// Task behavior: `init` / `dispatch` for one AO.
 /// The instance lives in `SST_TaskCritCtx::task`, not on the trait.
 pub trait SST_TaskHandler: Send + 'static {
-    type Evt: Sync + 'static;
+    type Evt: Send + Sync + 'static;
 
     fn init(&mut self, ie: Option<&Self::Evt>);
+    /// RTC: `&E` only. Cannot `post` / `publish` / `Clone` the event
+    /// being dispatched — there is no `EvtRef` here. Broadcast is
+    /// `alloc` then `publish`.
     fn dispatch(&mut self, e: &Self::Evt);
 }
 
@@ -26,7 +31,7 @@ pub trait SST_TaskHandler: Send + 'static {
 /// for posts.
 struct SST_TaskCritCtx<E, H, const Q: usize>
 where
-    E: Sync + 'static,
+    E: Send + Sync + 'static,
 {
     qBuf: [Option<EvtRef<E>>; Q],
     end: usize,
@@ -40,7 +45,7 @@ where
 
 impl<E, H, const Q: usize> SST_TaskCritCtx<E, H, Q>
 where
-    E: Sync + 'static,
+    E: Send + Sync + 'static,
 {
     fn qPush(&mut self, e: EvtRef<E>) -> Result<(), EvtRef<E>> {
         if self.nUsed > self.end {
@@ -125,29 +130,62 @@ where
     /// Third value is queue-empty after pop (occupancy is scheduler).
     fn getEvt(&self, cs: &P::CritGuard) -> Option<(EvtRef<H::Evt>, H, bool)> {
         let ctx = self.critCtx.borrowMut(cs);
+        if ctx.task.is_none() {
+            return None;
+        }
         let e = ctx.qPop()?;
         let emptied = ctx.nUsed == 0;
         let task = ctx.task.take().expect("task");
         Some((e, task, emptied))
     }
 
-    /// Run RTC outside CS. Put `task` back when it ends.
-    fn runRtc(&self, e: EvtRef<H::Evt>, mut task: H) {
-        task.dispatch(e.asEvt());
+    fn putTask(&self, task: H) {
         withCritical::<P, _>(|cs| {
             self.critCtx.borrowMut(cs).task = Some(task);
         });
     }
 
+    /// Run RTC outside CS. Put `task` back even if `dispatch` panics,
+    /// then drop `e` so a pooled recycle can enter CS. Never drop
+    /// `EvtRef` while holding a `CritGuard`.
+    fn runRtc(&self, e: EvtRef<H::Evt>, task: H) {
+        struct PutBack<'a, H, P, const Q: usize>
+        where
+            H: SST_TaskHandler,
+            P: SST_Kernel,
+        {
+            task: Option<H>,
+            owner: &'a SST_Task<H, P, Q>,
+        }
+        impl<H, P, const Q: usize> Drop for PutBack<'_, H, P, Q>
+        where
+            H: SST_TaskHandler,
+            P: SST_Kernel,
+        {
+            fn drop(&mut self) {
+                if let Some(task) = self.task.take() {
+                    self.owner.putTask(task);
+                }
+            }
+        }
+        {
+            let mut put = PutBack {
+                task: Some(task),
+                owner: self,
+            };
+            put.task.as_mut().unwrap().dispatch(e.asEvt());
+            // EvtRef stays here; see `SST_TaskHandler::dispatch`.
+        }
+        drop(e);
+    }
+
     /// Same take/put as dispatch: `init` also needs `&mut H` outside CS.
     fn initRtc(&self, ie: Option<&H::Evt>) {
-        let mut task = withCritical::<P, _>(|cs| {
-            self.critCtx.borrowMut(cs).task.take().expect("task")
-        });
+        let mut task =
+            withCritical::<P, _>(|cs| self.critCtx.borrowMut(cs).task.take())
+                .expect("task");
         task.init(ie);
-        withCritical::<P, _>(|cs| {
-            self.critCtx.borrowMut(cs).task = Some(task);
-        });
+        self.putTask(task);
     }
 }
 
@@ -214,7 +252,8 @@ where
     }
 
     /// Register one AO (C `SST_Task_start`): occupy the slot, store
-    /// prio, `SST_Kernel::setPrio`, then `initRtc`.
+    /// prio, `initRtc`, then `SST_Kernel::setPrio`. Bind after init
+    /// so the host thread cannot `activate` while `task` is out.
     pub fn start<H, const Q: usize>(
         &'static self,
         task: &'static SST_Task<H, P, Q>,
@@ -225,14 +264,20 @@ where
     {
         assert!(prio > 0 && (prio as usize) <= MAX_PRIO);
         let i = (prio as usize) - 1;
-        withCritical::<P, _>(|cs| {
+        let occupied = withCritical::<P, _>(|cs| {
             let slots = self.slots.borrowMut(cs);
-            assert!(slots[i].is_none(), "priority already taken");
+            if slots[i].is_some() {
+                return true;
+            }
             slots[i] = Some(task);
+            false
         });
+        if occupied {
+            panic!("priority already taken");
+        }
         task.setPrio(prio);
-        P::setPrio(task, prio);
         task.initRtc(ie);
+        P::setPrio(task, prio);
     }
 
     /// `takeEvt` then SIGNAL. Occupancy is this scheduler; wake is
@@ -258,6 +303,7 @@ where
             }
         });
         if let Some(rejected) = rejected {
+            // Outside CS: pooled Drop recycles via enterCritical.
             drop(rejected);
             panic!("AO queue overflow");
         }
@@ -265,7 +311,8 @@ where
 
     /// Block until this AO has an event. Does not dispatch.
     /// Loops across `take` so a spurious wakeup cannot return empty.
-    /// QV `take` does not block: do not `wait` on an empty QV queue.
+    /// QXK only. QV `run` does not `wait`: empty ready-set → `idle`
+    /// once, then CLZ again.
     pub fn wait<H, const Q: usize>(&'static self, task: &SST_Task<H, P, Q>)
     where
         H: SST_TaskHandler,
@@ -288,6 +335,10 @@ where
         let prio = task.prio();
         let cs = P::enterCritical();
         let Some((e, h, empty)) = task.getEvt(&cs) else {
+            if prio != 0 && task.isEmpty(&cs) {
+                self.readySet
+                    .fetch_and(!(1u32 << (prio - 1)), Ordering::Release);
+            }
             return;
         };
         if empty {
@@ -308,7 +359,8 @@ where
 }
 
 // SAFETY: exclusive access is the live `SST_Kernel::CritGuard` from
-// `enterCritical`. This is the only `unsafe impl Sync` in the crate.
+// `enterCritical`. `EvtRef` has its own `Send`/`Sync` for pooled
+// pointers.
 unsafe impl<T, P> Sync for Locked<T, P>
 where
     T: Send,
@@ -344,12 +396,19 @@ pub trait SST_Kernel: 'static + Sync {
     /// be constructible outside `enterCritical`.
     type CritGuard;
 
+    /// The CS for `pend` / `take` / `post` and future pool
+    /// `alloc` / `put`. Each kernel implements what it means:
+    /// MCU masks IRQs if it posts from ISR; host may use a
+    /// thread mutex (not ISR-safe). Callers do not pick a
+    /// second ISR API — they always enter here.
     fn enterCritical() -> Self::CritGuard;
     /// SIGNAL: queue still under `cs`.
     fn pend(prio: Prio, cs: &Self::CritGuard);
     /// WAIT: atomically leave `cs`, block, return holding `cs` again.
-    /// QV: return `cs` unchanged.
+    /// QV: unused (`run` idles on empty ready-set; do not `wait`).
     fn take(prio: Prio, cs: Self::CritGuard) -> Self::CritGuard;
+    /// QXK: idle the `run` thread. QV: one pass when ready-set is
+    /// empty (typically unmask IRQ / WFI), then `run` looks again.
     fn idle();
     fn scheduler() -> &'static SST_Scheduler<Self>
     where
@@ -365,7 +424,9 @@ pub trait SST_Kernel: 'static + Sync {
     fn start()
     where
         Self: Sized;
-    /// C `SST_Task_run`: `start`, then board `onStart`, then idle.
+    /// C `SST_Task_run`: `start`, board `onStart`, then the kernel
+    /// loop. QXK: `idle` the `run` thread (AOs `wait`/`activate`).
+    /// QV: CLZ ready-set → `slot` → `activate`; empty → `idle` once.
     /// The crate does not call `SST_Bsp`; the kernel impl does.
     fn run() -> !
     where
@@ -378,6 +439,110 @@ where
 {
     let crit = P::enterCritical();
     f(&crit)
+}
+
+/// Slot `refCtr` under CS: 0 = free, else live `EvtRef` count.
+/// Event values live in per-slot cells so `alloc` never `&mut`s a
+/// live event another handle is reading.
+pub struct SST_EvtPool<E, P, const N: usize>
+where
+    E: Send + Sync + 'static,
+    P: SST_Kernel,
+{
+    refCtr: Locked<[u8; N], P>,
+    slots: [UnsafeCell<MaybeUninit<E>>; N],
+}
+
+// SAFETY: `refCtr` only mutates under `CritGuard`. Live `EvtRef`s share
+// the slot; the count is the handle count. `E` is only written at 0.
+unsafe impl<E, P, const N: usize> Sync for SST_EvtPool<E, P, N>
+where
+    E: Send + Sync + 'static,
+    P: SST_Kernel,
+{
+}
+
+impl<E, P, const N: usize> SST_EvtPool<E, P, N>
+where
+    E: Send + Sync + 'static,
+    P: SST_Kernel,
+{
+    pub const fn new() -> Self {
+        const {
+            assert!(N > 0 && N <= u16::MAX as usize);
+        }
+        Self {
+            refCtr: Locked::new([0u8; N]),
+            slots: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+        }
+    }
+
+    pub fn alloc(&'static self, evt: E) -> EvtRef<E> {
+        let placed = withCritical::<P, _>(|cs| {
+            let refs = self.refCtr.borrowMut(cs);
+            for (i, n) in refs.iter_mut().enumerate() {
+                if *n == 0 {
+                    *n = 1;
+                    let cell = self.slots[i].get();
+                    unsafe {
+                        (*cell).write(evt);
+                        return Ok(EvtRef::fromPooled(
+                            self,
+                            i as u16,
+                            NonNull::new_unchecked((*cell).as_mut_ptr()),
+                        ));
+                    }
+                }
+            }
+            Err(evt)
+        });
+        match placed {
+            Ok(e) => e,
+            Err(_) => panic!("event pool empty"),
+        }
+    }
+}
+
+impl<E, P, const N: usize> SST_EvtRecycle for SST_EvtPool<E, P, N>
+where
+    E: Send + Sync + 'static,
+    P: SST_Kernel,
+{
+    fn share(&self, slot: usize) {
+        let r = withCritical::<P, _>(|cs| {
+            let refs = self.refCtr.borrowMut(cs);
+            if slot >= N || refs[slot] == 0 {
+                return 0u8;
+            }
+            if refs[slot] == 255 {
+                return 255;
+            }
+            refs[slot] += 1;
+            1
+        });
+        match r {
+            0 => panic!("share of free slot"),
+            255 => panic!("event refCtr overflow"),
+            _ => {}
+        }
+    }
+
+    fn recycle(&self, slot: usize) {
+        debug_assert!(slot < N);
+        let taken = withCritical::<P, _>(|cs| {
+            let refs = self.refCtr.borrowMut(cs);
+            if slot >= N || refs[slot] == 0 {
+                return None;
+            }
+            if refs[slot] > 1 {
+                refs[slot] -= 1;
+                return None;
+            }
+            refs[slot] = 0;
+            Some(unsafe { (*self.slots[slot].get()).assume_init_read() })
+        });
+        drop(taken);
+    }
 }
 
 /// Board / application lifecycle. The crate never calls these.

@@ -22,6 +22,8 @@ impl SST_Kernel for StdPort {
     type CritGuard = MutexGuard<'static, ()>;
 
     fn enterCritical() -> Self::CritGuard {
+        // 本口：线程 Mutex，ISR 里无效。要在 ISR 里 post/alloc，
+        // 换一个把 enterCritical 做成关 IRQ 的 Kernel。
         StdPort_crit_.lock().expect("crit")
     }
 
