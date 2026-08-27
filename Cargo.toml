@@ -2,8 +2,11 @@
 name = "rs_sst"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal no_std SST-style active object primitives."
+description = "no_std AO scheduler + Kernel/BSP."
 license = "WTFPL"
 readme = "README.md"
 
 [dependencies]
+
+[dev-dependencies]
+rs_hsm_ = { path = "../rs_hsm_" }
