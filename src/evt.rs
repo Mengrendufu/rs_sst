@@ -9,8 +9,8 @@ pub trait SST_Evt: Send + Sync + 'static {
     fn sig(&self) -> u16;
 }
 
-/// Return a pooled slot. Last handle takes the event out under CS
-/// and drops it after leaving CS.
+/// Return a pooled slot. Last handle takes the event out under the
+/// Critical Section and drops it after leaving the Critical Section.
 pub(crate) trait SST_EvtRecycle: Sync {
     /// Must not panic.
     fn recycle(&self, slot: usize);

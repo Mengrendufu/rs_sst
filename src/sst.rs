@@ -26,9 +26,9 @@ pub trait SST_TaskHandler: Send + 'static {
 /// One AO's shared mutable block. Needs `SST_Kernel::CritGuard`.
 ///
 /// Queue and `task` share this cell because `takeEvt` `borrowMut`s
-/// the whole block. Dispatch must hold `&mut H` outside the CS, so
-/// `task` is taken out for the RTC window; the queue stays here
-/// for posts.
+/// the whole block. Dispatch must hold `&mut H` outside the Critical
+/// Section, so `task` is taken out for the RTC window; the queue
+/// stays here for posts.
 struct SST_TaskCritCtx<E, H, const Q: usize>
 where
     E: Send + Sync + 'static,
@@ -112,8 +112,9 @@ where
         self.critCtx.borrowMut(cs).nUsed == 0
     }
 
-    /// Take an event into the queue. Caller holds CS. `Ok(true)` =
-    /// was empty (SIGNAL is the scheduler's job).
+    /// Take an event into the queue. Caller holds the Critical
+    /// Section. `Ok(true)` = was empty (SIGNAL is the scheduler's
+    /// job).
     fn takeEvt(
         &self,
         cs: &P::CritGuard,
@@ -125,8 +126,9 @@ where
         Ok(first)
     }
 
-    /// Same CS: get the event pointer out of the ring, and take
-    /// `task` out so `takeEvt`'s `borrowMut` cannot alias `&mut H`.
+    /// Same Critical Section: get the event pointer out of the ring,
+    /// and take `task` out so `takeEvt`'s `borrowMut` cannot alias
+    /// `&mut H`.
     /// Third value is queue-empty after pop (occupancy is scheduler).
     fn getEvt(&self, cs: &P::CritGuard) -> Option<(EvtRef<H::Evt>, H, bool)> {
         let ctx = self.critCtx.borrowMut(cs);
@@ -145,9 +147,10 @@ where
         });
     }
 
-    /// Run RTC outside CS. Put `task` back even if `dispatch` panics,
-    /// then drop `e` so a pooled recycle can enter CS. Never drop
-    /// `EvtRef` while holding a `CritGuard`.
+    /// Run RTC outside the Critical Section. Put `task` back even if
+    /// `dispatch` panics, then drop `e` so a pooled recycle can enter
+    /// the Critical Section. Never drop `EvtRef` while holding a
+    /// `CritGuard`.
     fn runRtc(&self, e: EvtRef<H::Evt>, task: H) {
         struct PutBack<'a, H, P, const Q: usize>
         where
@@ -179,7 +182,8 @@ where
         drop(e);
     }
 
-    /// Same take/put as dispatch: `init` also needs `&mut H` outside CS.
+    /// Same take/put as dispatch: `init` also needs `&mut H` outside
+    /// the Critical Section.
     fn initRtc(&self, ie: Option<&H::Evt>) {
         let mut task =
             withCritical::<P, _>(|cs| self.critCtx.borrowMut(cs).task.take())
@@ -303,7 +307,8 @@ where
             }
         });
         if let Some(rejected) = rejected {
-            // Outside CS: pooled Drop recycles via enterCritical.
+            // Outside the Critical Section: pooled Drop recycles via
+            // enterCritical.
             drop(rejected);
             panic!("AO queue overflow");
         }
@@ -379,7 +384,7 @@ where
         }
     }
 
-    /// Take `&mut T` out of the critical section. Callers must not
+    /// Take `&mut T` out of the Critical Section. Callers must not
     /// use `unsafe` on the returned value.
     pub(crate) fn borrowMut<'a>(
         &'a self,
@@ -392,19 +397,20 @@ where
 /// CPU / OS. Wake/block and thread/IRQ bind are this trait.
 /// No default bodies.
 pub trait SST_Kernel: 'static + Sync {
-    /// Dropping the guard leaves the critical section. Must not
+    /// Dropping the guard leaves the Critical Section. Must not
     /// be constructible outside `enterCritical`.
     type CritGuard;
 
-    /// The CS for `pend` / `take` / `post` and future pool
+    /// The Critical Section for `pend` / `take` / `post` and future pool
     /// `alloc` / `put`. Each kernel implements what it means:
     /// MCU masks IRQs if it posts from ISR; host may use a
     /// thread mutex (not ISR-safe). Callers do not pick a
     /// second ISR API — they always enter here.
     fn enterCritical() -> Self::CritGuard;
-    /// SIGNAL: queue still under `cs`.
+    /// SIGNAL: queue still under the Critical Section.
     fn pend(prio: Prio, cs: &Self::CritGuard);
-    /// WAIT: atomically leave `cs`, block, return holding `cs` again.
+    /// WAIT: atomically leave the Critical Section, block, return
+    /// holding it again.
     /// QV: unused (`run` idles on empty ready-set; do not `wait`).
     fn take(prio: Prio, cs: Self::CritGuard) -> Self::CritGuard;
     /// QXK: idle the `run` thread. QV: one pass when ready-set is
@@ -441,7 +447,8 @@ where
     f(&crit)
 }
 
-/// Slot `refCtr` under CS: 0 = free, else live `EvtRef` count.
+/// Slot `refCtr` under the Critical Section: 0 = free, else live
+/// `EvtRef` count.
 /// Event values live in per-slot cells so `alloc` never `&mut`s a
 /// live event another handle is reading.
 pub struct SST_EvtPool<E, P, const N: usize>

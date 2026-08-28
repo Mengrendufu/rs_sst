@@ -1,13 +1,15 @@
 //============================================================================
 // Copyright (C) 2026 Sunny Matato
 //============================================================================
-//! no_std AO scheduler (`SST_Kernel` / `SST_Scheduler` / `SST_Bsp`).
+//! no_std AO scheduler (`SST_Kernel` / `SST_Scheduler` / `SST_Bsp` /
+//! `SST_TimeEvt`).
 #![no_std]
 #![allow(non_camel_case_types, non_snake_case)]
 
 mod evt;
 mod pubsub;
 mod sst;
+mod time;
 
 pub use evt::{EvtRef, SST_Evt};
 pub use pubsub::SST_PubSub;
@@ -15,6 +17,7 @@ pub use sst::{
     MAX_PRIO, Prio, SST_Bsp, SST_EvtPool, SST_Kernel, SST_Scheduler,
     SST_Slot, SST_Task, SST_TaskHandler, withCritical,
 };
+pub use time::{SST_Ticker, SST_TimeEvt};
 
 #[cfg(test)]
 mod tests {
@@ -686,5 +689,58 @@ mod tests {
         assert!(rec.isEmpty());
         let e2 = pool.alloc(TestSig::A);
         drop(e2);
+    }
+
+    #[test]
+    fn timeEvtOneShotPostsAfterCtrTicks() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.arm(2, 0);
+        ticker.tick();
+        assert!(rec.isEmpty());
+        ticker.tick();
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+        ticker.tick();
+        ticker.tick();
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+    }
+
+    #[test]
+    fn timeEvtPeriodicRearms() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.arm(1, 1);
+        ticker.tick();
+        sched.activate(task);
+        ticker.tick();
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A, TestSig::A]);
+    }
+
+    #[test]
+    fn timeEvtDisarmSkipsPost() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.arm(1, 0);
+        assert!(te.disarm());
+        ticker.tick();
+        assert_eq!(sched.readySet(), 0);
+        assert!(rec.isEmpty());
     }
 }

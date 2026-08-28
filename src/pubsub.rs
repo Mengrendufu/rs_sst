@@ -28,7 +28,9 @@ where
 }
 
 /// Signal → subscriber prio bitmask. App-owned.
-/// Participating AOs share `E`. See `SST_TaskHandler::dispatch`.
+/// Participating AOs share `E` (one type for the bus; wrapping a
+/// broadcast enum in per-AO enums does not unify them). See
+/// `SST_TaskHandler::dispatch`.
 pub struct SST_PubSub<E, P, const SIGS: usize>
 where
     E: SST_Evt,

@@ -1,7 +1,7 @@
 //============================================================================
 // Copyright (C) 2026 Sunny Matato
 //============================================================================
-//! 板级：控制台、节拍源。时间事件组件不在本 crate，节拍只回调已 arm 的钩子。
+//! 板级：控制台、节拍源。节拍里调应用登记的 `SST_Ticker::tick`。
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 use std::sync::Mutex;
@@ -11,11 +11,9 @@ use std::time::Duration;
 use rs_sst::SST_Bsp;
 
 pub const BSP_TICKS_PER_SEC: u32 = 2;
-const BSP_TIME_EVT_MAX_: usize = 8;
 
 static BSP_console_: Mutex<()> = Mutex::new(());
-static BSP_timeEvts_: Mutex<[Option<fn()>; BSP_TIME_EVT_MAX_]> =
-    Mutex::new([None; BSP_TIME_EVT_MAX_]);
+static BSP_timeTick_: Mutex<Option<fn()>> = Mutex::new(None);
 
 pub struct StdBsp;
 
@@ -24,26 +22,18 @@ pub fn BSP_print(id: &str, msg: &str) {
     print!("{id}{msg}");
 }
 
-/// AO 在 `init` 里登记自己的超时投递。BSP 不认识具体 Task 类型。
-pub fn BSP_armTimeEvt(onTick: fn()) {
-    let mut slots = BSP_timeEvts_.lock().expect("timeEvts");
-    for slot in slots.iter_mut() {
-        if slot.is_none() {
-            *slot = Some(onTick);
-            return;
-        }
-    }
-    panic!("BSP time-evt table full");
+/// C BSP SysTick → `SST_TimeEvt_tick`。应用把 `SST_Ticker::tick` 塞进来。
+pub fn BSP_setTimeTick(tick: fn()) {
+    *BSP_timeTick_.lock().expect("timeTick") = Some(tick);
 }
 
 fn BSP_ticker_() {
     let period = Duration::from_millis(1000 / u64::from(BSP_TICKS_PER_SEC));
     loop {
         thread::sleep(period);
-        let hooks = *BSP_timeEvts_.lock().expect("timeEvts");
-        for onTick in hooks.iter().flatten() {
-            onTick();
-        }
+        let tick =
+            BSP_timeTick_.lock().expect("timeTick").expect("time tick");
+        tick();
     }
 }
 

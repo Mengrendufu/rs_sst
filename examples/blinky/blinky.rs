@@ -1,13 +1,17 @@
 //============================================================================
 // Copyright (C) 2026 Sunny Matato
 //============================================================================
-//! Blinky AO：On/Off HSM。超时静态投递；Ping 走事件池。
+//! Blinky AO：On/Off HSM。`Blinky` = hsm + Ctx + TimeEvt；超时走静态
+//! TimeEvt，Ping 走事件池。
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 use rs_hsm_::{SM_Hsm, SM_HsmState, SM_HsmTrait, SM_RetState, SM_StatePtr};
-use rs_sst::{EvtRef, SST_EvtPool, SST_Kernel, SST_Task, SST_TaskHandler};
+use rs_sst::{
+    SST_EvtPool, SST_Kernel, SST_Task, SST_TaskHandler, SST_Ticker,
+    SST_TimeEvt,
+};
 
-use crate::bsp::{BSP_armTimeEvt, BSP_print};
+use crate::bsp::BSP_print;
 use crate::port::StdPort;
 
 const Blinky_Q_LEN: usize = 4;
@@ -22,6 +26,9 @@ pub enum Blinky_Evt {
 
 static Blinky1_timeEvt: Blinky_Evt = Blinky_Evt::TIMEOUT_SIG;
 static Blinky2_timeEvt: Blinky_Evt = Blinky_Evt::TIMEOUT_SIG;
+static Blinky_ticker_: SST_Ticker<Blinky_Evt, StdPort> = SST_Ticker::new();
+static Blinky1_te_: SST_TimeEvt<Blinky_Evt, StdPort> = SST_TimeEvt::new();
+static Blinky2_te_: SST_TimeEvt<Blinky_Evt, StdPort> = SST_TimeEvt::new();
 // Ping 走事件池（post 时 alloc，dispatch 后 Drop）。超时保持静态。
 static Blinky_pingPool_: SST_EvtPool<
     Blinky_Evt,
@@ -29,45 +36,71 @@ static Blinky_pingPool_: SST_EvtPool<
     Blinky_PING_POOL_LEN,
 > = SST_EvtPool::new();
 
+/// HSM `me`：只有状态图要碰的数据。
 struct BlinkyCtx {
     id: &'static str,
     peer: &'static SST_Task<Blinky, StdPort, Blinky_Q_LEN>,
-    onTick: fn(),
+}
+
+/// AO 旁路：静态 TimeEvt 接线。不进 Ctx，避免 RTC 搬 `H` 时悬链。
+struct BlinkyTimeEvt {
+    te: &'static SST_TimeEvt<Blinky_Evt, StdPort>,
+    sig: &'static Blinky_Evt,
+    ao: &'static SST_Task<Blinky, StdPort, Blinky_Q_LEN>,
+}
+
+impl BlinkyTimeEvt {
+    const fn new(
+        te: &'static SST_TimeEvt<Blinky_Evt, StdPort>,
+        sig: &'static Blinky_Evt,
+        ao: &'static SST_Task<Blinky, StdPort, Blinky_Q_LEN>,
+    ) -> Self {
+        Self { te, sig, ao }
+    }
+
+    fn ctorArm(&self) {
+        self.te.ctor(&Blinky_ticker_, self.sig, self.ao);
+        self.te.arm(1, 1);
+    }
 }
 
 pub struct Blinky {
     hsm: SM_Hsm<BlinkyCtx>,
     ctx: BlinkyCtx,
+    timer: BlinkyTimeEvt,
 }
 
 impl Blinky {
     const fn new(
         id: &'static str,
         peer: &'static SST_Task<Blinky, StdPort, Blinky_Q_LEN>,
-        onTick: fn(),
+        timer: BlinkyTimeEvt,
     ) -> Self {
         Self {
             hsm: SM_Hsm::new(),
-            ctx: BlinkyCtx { id, peer, onTick },
+            ctx: BlinkyCtx { id, peer },
+            timer,
         }
     }
 }
 
-fn Blinky1_onTick_() {
-    StdPort::scheduler()
-        .post(&AO_Blinky1, EvtRef::fromStatic(&Blinky1_timeEvt));
-}
-
-fn Blinky2_onTick_() {
-    StdPort::scheduler()
-        .post(&AO_Blinky2, EvtRef::fromStatic(&Blinky2_timeEvt));
+pub fn tick() {
+    Blinky_ticker_.tick();
 }
 
 pub static AO_Blinky1: SST_Task<Blinky, StdPort, Blinky_Q_LEN> =
-    SST_Task::new(Blinky::new("Blinky1", &AO_Blinky2, Blinky1_onTick_));
+    SST_Task::new(Blinky::new(
+        "Blinky1",
+        &AO_Blinky2,
+        BlinkyTimeEvt::new(&Blinky1_te_, &Blinky1_timeEvt, &AO_Blinky1),
+    ));
 
 pub static AO_Blinky2: SST_Task<Blinky, StdPort, Blinky_Q_LEN> =
-    SST_Task::new(Blinky::new("Blinky2", &AO_Blinky1, Blinky2_onTick_));
+    SST_Task::new(Blinky::new(
+        "Blinky2",
+        &AO_Blinky1,
+        BlinkyTimeEvt::new(&Blinky2_te_, &Blinky2_timeEvt, &AO_Blinky2),
+    ));
 
 fn Blinky_postPing_(me: &BlinkyCtx) {
     StdPort::scheduler()
@@ -145,7 +178,7 @@ impl SST_TaskHandler for Blinky {
 
     fn init(&mut self, _ie: Option<&Blinky_Evt>) {
         BlinkyCtx::init(&mut self.hsm, &mut self.ctx);
-        BSP_armTimeEvt(self.ctx.onTick);
+        self.timer.ctorArm();
     }
 
     fn dispatch(&mut self, e: &Blinky_Evt) {
