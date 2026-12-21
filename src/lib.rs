@@ -14,8 +14,8 @@ mod time;
 pub use evt::{EvtRef, SST_Evt};
 pub use pubsub::SST_PubSub;
 pub use sst::{
-    MAX_PRIO, Prio, SST_Bsp, SST_EvtPool, SST_Kernel, SST_Scheduler,
-    SST_Slot, SST_Task, SST_TaskHandler, withCritical,
+    MAX_PRIO, Prio, SST_Bsp, SST_EQueue, SST_EvtPool, SST_Kernel,
+    SST_Scheduler, SST_Slot, SST_Task, SST_TaskHandler, withCritical,
 };
 pub use time::{SST_Ticker, SST_TimeEvt};
 
@@ -33,9 +33,17 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum TestSig {
         A,
+        B,
+        C,
+        D,
+        Zero,
     }
 
     static EVT_A: TestSig = TestSig::A;
+    static EVT_B: TestSig = TestSig::B;
+    static EVT_C: TestSig = TestSig::C;
+    static EVT_D: TestSig = TestSig::D;
+    static EVT_ZERO: TestSig = TestSig::Zero;
 
     struct TestPort;
 
@@ -181,8 +189,13 @@ mod tests {
 
     fn recAo() -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, 4>)
     {
+        recAoWith::<4>()
+    }
+
+    fn recAoWith<const Q: usize>()
+    -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, Q>) {
         let rec = leak(RecLog::new());
-        let task = leak(SST_Task::<_, TestPort, 4>::new(RecHandler { rec }));
+        let task = leak(SST_Task::<_, TestPort, Q>::new(RecHandler { rec }));
         (rec, task)
     }
 
@@ -623,7 +636,13 @@ mod tests {
 
     impl SST_Evt for TestSig {
         fn sig(&self) -> u16 {
-            1
+            match self {
+                TestSig::A => 1,
+                TestSig::B => 2,
+                TestSig::C => 3,
+                TestSig::D => 4,
+                TestSig::Zero => 0,
+            }
         }
     }
 
@@ -640,6 +659,36 @@ mod tests {
         let c = pool.alloc(TestSig::A);
         assert_eq!(*c.asEvt(), TestSig::A);
         drop(c);
+    }
+
+    #[test]
+    fn poolRecyclesValueInPlace() {
+        struct DropEvt {
+            drops: &'static AtomicU32,
+            pool: &'static SST_EvtPool<DropEvt, TestPort, 1>,
+        }
+
+        impl Drop for DropEvt {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                // The slot is still occupied while its value is dropping.
+                assert_eq!(self.pool.getUse(), 1);
+            }
+        }
+
+        let drops: &'static AtomicU32 = leak(AtomicU32::new(0));
+        let pool: &'static SST_EvtPool<DropEvt, TestPort, 1> =
+            leak(SST_EvtPool::new());
+        let e = pool.alloc(DropEvt { drops, pool });
+        assert_eq!(pool.getUse(), 1);
+        drop(e);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.getUse(), 0);
+        assert_eq!(pool.getFree(), 1);
+
+        let e2 = pool.alloc(DropEvt { drops, pool });
+        drop(e2);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -742,5 +791,479 @@ mod tests {
         ticker.tick();
         assert_eq!(sched.readySet(), 0);
         assert!(rec.isEmpty());
+    }
+
+    #[test]
+    fn evtPoolWatermarksAndStickyMin() {
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 2>::new());
+        assert_eq!(pool.getUse(), 0);
+        assert_eq!(pool.getFree(), 2);
+        assert_eq!(pool.getMin(), 2);
+        assert_eq!(pool.getBlockSize(), std::mem::size_of::<TestSig>());
+        assert_eq!(pool.getMaxBlockSize(), std::mem::size_of::<TestSig>());
+
+        let a = pool.alloc(TestSig::A);
+        assert_eq!(pool.getUse(), 1);
+        assert_eq!(pool.getFree(), 1);
+        assert_eq!(pool.getMin(), 1);
+
+        let b = a.clone();
+        assert_eq!(pool.getUse(), 1);
+        assert_eq!(pool.getFree(), 1);
+        drop(a);
+        assert_eq!(pool.getUse(), 1);
+        drop(b);
+        assert_eq!(pool.getUse(), 0);
+        assert_eq!(pool.getFree(), 2);
+        assert_eq!(pool.getMin(), 1);
+    }
+
+    #[test]
+    fn staticEventIsNeverRecycled() {
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let e = EvtRef::fromStatic(&EVT_A);
+        assert_eq!(*e.asEvt(), TestSig::A);
+        assert_eq!(pool.getUse(), 0);
+        drop(e);
+        assert_eq!(pool.getUse(), 0);
+        assert_eq!(pool.getFree(), 1);
+    }
+
+    #[test]
+    fn taskQueueCapacityWatermarksAndQueries() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAoWith::<2>();
+        sched.start(task, 1, None);
+        assert_eq!(sched.getQueueUse(1), 0);
+        assert_eq!(sched.getQueueFree(1), 3); // Q + 1
+        assert_eq!(sched.getQueueMin(1), 3);
+        assert_eq!(task.getQueueUse(), 0);
+        assert_eq!(task.getQueueFree(), 3);
+        assert_eq!(task.getQueueMin(), 3);
+
+        sched.post(task, EvtRef::fromStatic(&EVT_B));
+        assert_eq!(sched.getQueueUse(1), 1);
+        assert_eq!(sched.getQueueFree(1), 2);
+        assert_eq!(sched.getQueueMin(1), 2);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::B]);
+        assert_eq!(sched.getQueueUse(1), 0);
+        assert_eq!(sched.getQueueFree(1), 3);
+        assert_eq!(sched.getQueueMin(1), 2); // sticky
+    }
+
+    #[test]
+    fn postLIFODeliversFrontOfQueue() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAoWith::<2>();
+        sched.start(task, 1, None);
+        sched.post(task, EvtRef::fromStatic(&EVT_B));
+        sched.post(task, EvtRef::fromStatic(&EVT_C));
+        sched.postLIFO(task, EvtRef::fromStatic(&EVT_D));
+        assert_eq!(task.getQueueUse(), 3);
+        sched.activate(task);
+        sched.activate(task);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::D, TestSig::B, TestSig::C]);
+    }
+
+    #[test]
+    fn postOverflowPanicsAndLeavesQueueIntact() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAoWith::<2>();
+        sched.start(task, 1, None);
+        sched.post(task, EvtRef::fromStatic(&EVT_B));
+        sched.post(task, EvtRef::fromStatic(&EVT_C));
+        sched.post(task, EvtRef::fromStatic(&EVT_D));
+        assert_eq!(task.getQueueUse(), 3);
+        let e = catch_unwind(AssertUnwindSafe(|| {
+            sched.post(task, EvtRef::fromStatic(&EVT_A));
+        }));
+        assert!(e.is_err());
+        assert_eq!(task.getQueueUse(), 3);
+        let e = catch_unwind(AssertUnwindSafe(|| {
+            sched.postLIFO(task, EvtRef::fromStatic(&EVT_A));
+        }));
+        assert!(e.is_err());
+        assert_eq!(task.getQueueUse(), 3);
+        sched.activate(task);
+        sched.activate(task);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::B, TestSig::C, TestSig::D]);
+    }
+
+    #[test]
+    fn unregisterFreesPriorityAndClearsStarts() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (_recA, taskA) = recAoWith::<2>();
+        sched.start(taskA, 2, None);
+        assert_eq!(sched.getQueueUse(2), 0);
+        sched.unregister(taskA);
+        assert_eq!(taskA.prio(), 0);
+        let e = catch_unwind(AssertUnwindSafe(|| {
+            sched.post(taskA, EvtRef::fromStatic(&EVT_A));
+        }));
+        assert!(e.is_err());
+        let e = catch_unwind(AssertUnwindSafe(|| {
+            sched.unregister(taskA);
+        }));
+        assert!(e.is_err());
+
+        let (_recB, taskB) = recAoWith::<2>();
+        sched.start(taskB, 2, None);
+        assert_eq!(sched.getQueueUse(2), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "priority out of range")]
+    fn queueQueryRejectsPriorityZero() {
+        TestPort::scheduler().getQueueUse(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "task not registered")]
+    fn queueQueryRejectsUnregisteredPriority() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        sched.getQueueFree(7);
+    }
+
+    #[test]
+    fn equeueFifoLifoCapacityAndRingOrder() {
+        let eq = leak(SST_EQueue::<TestSig, TestPort, 2>::new());
+        assert!(eq.isEmpty());
+        assert_eq!(eq.getUse(), 0);
+        assert_eq!(eq.getFree(), 3);
+        assert_eq!(eq.getMin(), 3);
+
+        assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_A)));
+        assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_B)));
+        assert!(eq.enLIFO(&EvtRef::fromStatic(&EVT_C)));
+        assert_eq!(eq.getUse(), 3);
+        assert_eq!(eq.getFree(), 0);
+        assert_eq!(eq.getMin(), 0);
+        assert!(!eq.enFIFO(&EvtRef::fromStatic(&EVT_D)));
+
+        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::C));
+        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::A));
+        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::B));
+        assert!(eq.isEmpty());
+        assert!(eq.get().is_none());
+        assert_eq!(eq.getFree(), 3);
+        assert_eq!(eq.getMin(), 0);
+
+        // Wrap the ring several times while preserving FIFO order.
+        for _ in 0..3 {
+            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_A)));
+            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_B)));
+            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::A));
+            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_C)));
+            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::B));
+            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::C));
+            assert!(eq.isEmpty());
+        }
+    }
+
+    #[test]
+    fn deferRecallTransfersReference() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let eq = leak(SST_EQueue::<TestSig, TestPort, 2>::new());
+        let e = pool.alloc(TestSig::A);
+        assert!(task.defer(eq, &e));
+        assert_eq!(eq.getUse(), 1);
+        assert_eq!(task.getQueueUse(), 0);
+        assert_eq!(pool.getUse(), 1); // same slot, shared by caller + queue
+        drop(e);
+        assert_eq!(pool.getUse(), 1); // queue owns the sole remaining handle
+
+        assert!(task.recall(eq));
+        assert_eq!(eq.getUse(), 0);
+        assert_eq!(task.getQueueUse(), 1);
+        assert_eq!(pool.getUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+        assert_eq!(pool.getUse(), 0);
+        assert!(!task.recall(eq));
+    }
+
+    #[test]
+    fn deferFullAndFlushDeferredRecycles() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 4>::new());
+        let eq = leak(SST_EQueue::<TestSig, TestPort, 1>::new()); // capacity 2
+        let e1 = pool.alloc(TestSig::A);
+        let e2 = pool.alloc(TestSig::B);
+        let e3 = pool.alloc(TestSig::C);
+        assert!(task.defer(eq, &e1));
+        assert!(task.defer(eq, &e2));
+        assert!(!task.defer(eq, &e3)); // full returns false
+        drop(e1);
+        drop(e2);
+        drop(e3);
+        assert_eq!(eq.getUse(), 2);
+        assert_eq!(pool.getUse(), 2);
+        assert_eq!(task.flushDeferred(eq, 5), 2);
+        assert_eq!(eq.getUse(), 0);
+        assert_eq!(pool.getUse(), 0);
+        assert_eq!(task.flushDeferred(eq, 5), 0);
+        assert!(rec.isEmpty());
+    }
+
+    #[test]
+    fn timeEvtPeriodicDisarmTickAndRearm() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.arm(1, 2); // periodic, reload to 2 ticks
+        ticker.tick();
+        assert_eq!(task.getQueueUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+
+        ticker.tick();
+        assert_eq!(task.getQueueUse(), 0);
+        ticker.tick();
+        assert_eq!(task.getQueueUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A, TestSig::A]);
+
+        assert!(te.disarm());
+        ticker.tick(); // late tick unlinks the disarmed event
+        assert_eq!(task.getQueueUse(), 0);
+        te.arm(1, 0); // relink after the unlinking tick
+        ticker.tick();
+        assert_eq!(task.getQueueUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A, TestSig::A, TestSig::A]);
+        assert!(!te.disarm());
+    }
+
+    #[test]
+    fn timeEvtSignalZeroIsOrdinary() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_ZERO, task);
+        te.arm(1, 0);
+        ticker.tick();
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::Zero]);
+    }
+
+    #[test]
+    #[should_panic(expected = "time evt arm ctr == 0")]
+    fn timeEvtArmRejectsZeroCtr() {
+        let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
+        te.arm(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "time evt before ctor")]
+    fn timeEvtArmBeforeCtorPanics() {
+        let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
+        te.arm(1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "time evt already armed")]
+    fn timeEvtArmTwicePanics() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (_rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.arm(1, 0);
+        te.arm(1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "time evt already constructed")]
+    fn timeEvtCtorTwicePanics() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (_rec, task) = recAo();
+        sched.start(task, 1, None);
+        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let te = leak(SST_TimeEvt::new());
+        te.ctor(ticker, &EVT_A, task);
+        te.ctor(ticker, &EVT_A, task);
+    }
+
+    #[test]
+    #[should_panic(expected = "time evt before ctor")]
+    fn timeEvtDisarmBeforeCtorPanics() {
+        let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
+        let _ = te.disarm();
+    }
+
+    #[test]
+    fn pubsubSignalZeroIsOrdinary() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        let pubsub = leak(SST_PubSub::<TestSig, TestPort, 2>::new());
+        pubsub.subscribe(task, 0);
+        pubsub.publish(EvtRef::fromStatic(&EVT_ZERO));
+        assert_eq!(task.getQueueUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::Zero]);
+        pubsub.unsubscribe(task, 0);
+    }
+
+    #[test]
+    fn pubsubDeliversHighestPriorityFirstAndHoldsPoolSlot() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
+        let (lowRec, low) = recAo();
+        let (highRec, high) = recAo();
+        sched.start(low, 4, None);
+        sched.start(high, 5, None);
+        pubsub.subscribe(low, 1);
+        pubsub.subscribe(high, 1);
+        pubsub.publish(pool.alloc(TestSig::A));
+        assert_eq!(pool.getUse(), 1);
+
+        assert!(TestPort::runHighest());
+        assert_eq!(highRec.snapshot(), [TestSig::A]);
+        assert!(lowRec.isEmpty());
+        assert_eq!(pool.getUse(), 1);
+        assert!(TestPort::runHighest());
+        assert_eq!(lowRec.snapshot(), [TestSig::A]);
+        assert_eq!(pool.getUse(), 0);
+        assert!(!TestPort::runHighest());
+    }
+
+    #[test]
+    fn pubsubDuplicateSubscribeAndUnsubscribeAreIdempotent() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
+        let (rec, task) = recAo();
+        sched.start(task, 1, None);
+        pubsub.subscribe(task, 1);
+        pubsub.subscribe(task, 1);
+        pubsub.publish(pool.alloc(TestSig::A));
+        assert_eq!(task.getQueueUse(), 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+        assert_eq!(pool.getUse(), 0);
+
+        pubsub.unsubscribe(task, 1);
+        pubsub.unsubscribe(task, 1);
+        pubsub.publish(pool.alloc(TestSig::A));
+        assert_eq!(task.getQueueUse(), 0);
+        assert_eq!(pool.getUse(), 0);
+    }
+
+    #[test]
+    fn pubsubPublishWithNoSubscribersRecycles() {
+        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
+        pubsub.publish(pool.alloc(TestSig::A));
+        assert_eq!(pool.getUse(), 0);
+        let e2 = pool.alloc(TestSig::A);
+        drop(e2);
+    }
+
+    static LIFE_ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static LIFE_CRIT: Mutex<()> = Mutex::new(());
+
+    struct LifeBsp;
+    impl SST_Bsp for LifeBsp {
+        fn init() {
+            LIFE_ORDER.lock().expect("order").push("bspInit");
+        }
+        fn onStart() {
+            LIFE_ORDER.lock().expect("order").push("bspOnStart");
+        }
+    }
+
+    struct LifeHandler;
+    impl SST_TaskHandler for LifeHandler {
+        type Evt = TestSig;
+        fn init(&mut self, _ie: Option<&TestSig>) {
+            LIFE_ORDER.lock().expect("order").push("taskInit");
+        }
+        fn dispatch(&mut self, _e: &TestSig) {}
+    }
+
+    struct LifePort;
+    impl SST_Kernel for LifePort {
+        type CritGuard = MutexGuard<'static, ()>;
+        fn enterCritical() -> Self::CritGuard {
+            LIFE_CRIT.lock().expect("life crit")
+        }
+        fn pend(_prio: Prio, _cs: &Self::CritGuard) {}
+        fn take(_prio: Prio, cs: Self::CritGuard) -> Self::CritGuard {
+            cs
+        }
+        fn idle() {
+            LIFE_ORDER.lock().expect("order").push("idle");
+            panic!("lifecycle stop");
+        }
+        fn scheduler() -> &'static SST_Scheduler<Self> {
+            static SCHED: SST_Scheduler<LifePort> = SST_Scheduler::new();
+            &SCHED
+        }
+        fn setPrio(_slot: &'static dyn SST_Slot, _prio: Prio) {
+            LIFE_ORDER.lock().expect("order").push("setPrio");
+        }
+        fn start() {
+            LIFE_ORDER.lock().expect("order").push("kernelStart");
+        }
+        fn run() -> ! {
+            Self::start();
+            LifeBsp::onStart();
+            loop {
+                Self::idle();
+            }
+        }
+    }
+
+    #[test]
+    fn kernelLifecycleOrderMatchesC() {
+        LIFE_ORDER.lock().expect("order").clear();
+        LifeBsp::init();
+        let task = leak(SST_Task::<_, LifePort, 2>::new(LifeHandler));
+        LifePort::scheduler().start(task, 1, None);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            LifePort::run();
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            *LIFE_ORDER.lock().expect("order"),
+            [
+                "bspInit",
+                "taskInit",
+                "setPrio",
+                "kernelStart",
+                "bspOnStart",
+                "idle"
+            ]
+        );
     }
 }

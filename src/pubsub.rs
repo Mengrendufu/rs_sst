@@ -48,7 +48,7 @@ where
 {
     pub const fn new() -> Self {
         const {
-            assert!(SIGS > 1);
+            assert!(SIGS > 0 && SIGS <= 0x10000);
         }
         Self {
             subscr: Locked::new([0u32; SIGS]),
@@ -111,6 +111,6 @@ where
     }
 
     fn checkSig(sig: u16) {
-        assert!(sig > 0 && (sig as usize) < SIGS, "signal out of range");
+        assert!((sig as usize) < SIGS, "signal out of range");
     }
 }

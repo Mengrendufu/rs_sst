@@ -5,7 +5,7 @@
 //! TimeEvt，Ping 走事件池。
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
-use rs_hsm_::{SM_Hsm, SM_HsmState, SM_HsmTrait, SM_RetState, SM_StatePtr};
+use rs_hsm_::{Hsm, HsmStateRet, HsmTrait, SM_HSM_TOP, SM_State, StateRef};
 use rs_sst::{
     SST_EvtPool, SST_Kernel, SST_Task, SST_TaskHandler, SST_Ticker,
     SST_TimeEvt,
@@ -65,7 +65,7 @@ impl BlinkyTimeEvt {
 }
 
 pub struct Blinky {
-    hsm: SM_Hsm<BlinkyCtx>,
+    hsm: Option<Hsm<BlinkyCtx>>,
     ctx: BlinkyCtx,
     timer: BlinkyTimeEvt,
 }
@@ -77,7 +77,7 @@ impl Blinky {
         timer: BlinkyTimeEvt,
     ) -> Self {
         Self {
-            hsm: SM_Hsm::new(),
+            hsm: None,
             ctx: BlinkyCtx { id, peer },
             timer,
         }
@@ -115,61 +115,53 @@ fn Blinky_on_entry_(me: &mut BlinkyCtx) {
     BSP_print(me.id, "->On\n");
 }
 
-fn Blinky_off_(me: &mut BlinkyCtx, e: &Blinky_Evt) -> SM_RetState<BlinkyCtx> {
+fn Blinky_off_(me: &mut BlinkyCtx, e: &Blinky_Evt) -> HsmStateRet<BlinkyCtx> {
     match e {
         Blinky_Evt::TIMEOUT_SIG => {
             Blinky_postPing_(me);
-            SM_RetState::TRAN(&Blinky_on)
+            HsmStateRet::SM_TRANSITION(&Blinky_on)
         }
         Blinky_Evt::PING_SIG => {
             BSP_print(me.id, " got PING_SIG\n");
-            SM_RetState::HANDLED
+            HsmStateRet::SM_HANDLED
         }
     }
 }
 
-fn Blinky_on_(me: &mut BlinkyCtx, e: &Blinky_Evt) -> SM_RetState<BlinkyCtx> {
+fn Blinky_on_(me: &mut BlinkyCtx, e: &Blinky_Evt) -> HsmStateRet<BlinkyCtx> {
     match e {
         Blinky_Evt::TIMEOUT_SIG => {
             Blinky_postPing_(me);
-            SM_RetState::TRAN(&Blinky_off)
+            HsmStateRet::SM_TRANSITION(&Blinky_off)
         }
         Blinky_Evt::PING_SIG => {
             BSP_print(me.id, " got PING_SIG\n");
-            SM_RetState::HANDLED
+            HsmStateRet::SM_HANDLED
         }
     }
 }
 
-static Blinky_off: SM_HsmState<BlinkyCtx> = SM_HsmState {
-    super_: None,
-    init_: None,
-    entry_: Some(Blinky_off_entry_),
-    exit_: None,
-    handler_: Blinky_off_,
+static Blinky_off: SM_State<BlinkyCtx> = SM_State {
+    parent: SM_HSM_TOP,
+    init: None,
+    entry: Some(Blinky_off_entry_),
+    exit: None,
+    handler: Blinky_off_,
 };
 
-static Blinky_on: SM_HsmState<BlinkyCtx> = SM_HsmState {
-    super_: None,
-    init_: None,
-    entry_: Some(Blinky_on_entry_),
-    exit_: None,
-    handler_: Blinky_on_,
+static Blinky_on: SM_State<BlinkyCtx> = SM_State {
+    parent: SM_HSM_TOP,
+    init: None,
+    entry: Some(Blinky_on_entry_),
+    exit: None,
+    handler: Blinky_on_,
 };
 
-impl SM_HsmTrait for BlinkyCtx {
-    type Evt = Blinky_Evt;
+impl HsmTrait for BlinkyCtx {
+    type Event = Blinky_Evt;
 
-    fn topInitial(_me: &mut Self) -> SM_StatePtr<Self> {
+    fn top_initial(_me: &mut Self) -> StateRef<Self> {
         &Blinky_off
-    }
-
-    fn init(hsm: &mut SM_Hsm<Self>, me: &mut Self) {
-        hsm.init(me);
-    }
-
-    fn dispatch(hsm: &mut SM_Hsm<Self>, me: &mut Self, e: &Self::Evt) {
-        hsm.dispatch(me, e);
     }
 }
 
@@ -177,11 +169,13 @@ impl SST_TaskHandler for Blinky {
     type Evt = Blinky_Evt;
 
     fn init(&mut self, _ie: Option<&Blinky_Evt>) {
-        BlinkyCtx::init(&mut self.hsm, &mut self.ctx);
+        self.hsm = Some(Hsm::init(&mut self.ctx));
         self.timer.ctorArm();
     }
 
     fn dispatch(&mut self, e: &Blinky_Evt) {
-        BlinkyCtx::dispatch(&mut self.hsm, &mut self.ctx, e);
+        let Self { hsm, ctx, .. } = self;
+        let hsm = hsm.as_mut().expect("HSM not initialized");
+        hsm.dispatch(ctx, e);
     }
 }

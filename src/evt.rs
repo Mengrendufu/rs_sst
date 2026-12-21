@@ -1,20 +1,25 @@
 //============================================================================
 // Copyright (C) 2026 Sunny Matato
 //============================================================================
-use core::ptr::NonNull;
-
-/// Event identity for `SST_PubSub`. 0 is invalid; publishable
-/// signals are `1..SIGS`.
+/// Event identity for `SST_PubSub`. Signals are ordinary values;
+/// `0..SIGS` are all valid (C `maxPubSig`: `sig < maxPubSig`).
 pub trait SST_Evt: Send + Sync + 'static {
     fn sig(&self) -> u16;
 }
 
-/// Return a pooled slot. Last handle takes the event out under the
-/// Critical Section and drops it after leaving the Critical Section.
-pub(crate) trait SST_EvtRecycle: Sync {
-    /// Must not panic.
-    fn recycle(&self, slot: usize);
-    fn share(&self, slot: usize);
+/// Pool backing for a pooled `EvtRef`. All methods are invoked
+/// through a live handle; the pool owns the slot storage and the
+/// reference count.
+pub(crate) trait SST_EvtRecycle<E>: Sync
+where
+    E: Send + Sync + 'static,
+{
+    /// Borrow the slot value while at least one handle is alive.
+    fn evt(&self, slot: u16) -> &E;
+    /// Increment the slot reference count.
+    fn share(&self, slot: u16);
+    /// Decrement the slot reference count; the last handle recycles it.
+    fn recycle(&self, slot: u16);
 }
 
 enum EvtInner<E>
@@ -23,9 +28,8 @@ where
 {
     Static(&'static E),
     Pooled {
-        pool: &'static dyn SST_EvtRecycle,
+        pool: &'static dyn SST_EvtRecycle<E>,
         slot: u16,
-        ptr: NonNull<E>,
     },
 }
 
@@ -38,12 +42,6 @@ where
     inner: EvtInner<E>,
 }
 
-// SAFETY: `Static` is a shared `&'static`. `Pooled` shares a slot
-// whose `refCtr` is the live-handle count. `asEvt` only reads;
-// `alloc` writes only when `refCtr == 0`. `E: Send + Sync`.
-unsafe impl<E> Send for EvtRef<E> where E: Send + Sync + 'static {}
-unsafe impl<E> Sync for EvtRef<E> where E: Send + Sync + 'static {}
-
 impl<E> EvtRef<E>
 where
     E: Send + Sync + 'static,
@@ -55,12 +53,11 @@ where
     }
 
     pub(crate) fn fromPooled(
-        pool: &'static dyn SST_EvtRecycle,
+        pool: &'static dyn SST_EvtRecycle<E>,
         slot: u16,
-        ptr: NonNull<E>,
     ) -> Self {
         Self {
-            inner: EvtInner::Pooled { pool, slot, ptr },
+            inner: EvtInner::Pooled { pool, slot },
         }
     }
 
@@ -68,10 +65,7 @@ where
     pub fn asEvt(&self) -> &E {
         match &self.inner {
             EvtInner::Static(e) => e,
-            EvtInner::Pooled { ptr, .. } => {
-                // SAFETY: `refCtr > 0` for this slot until last Drop.
-                unsafe { ptr.as_ref() }
-            }
+            EvtInner::Pooled { pool, slot } => pool.evt(*slot),
         }
     }
 }
@@ -83,9 +77,9 @@ where
     fn clone(&self) -> Self {
         match &self.inner {
             EvtInner::Static(e) => Self::fromStatic(e),
-            EvtInner::Pooled { pool, slot, ptr } => {
-                pool.share(*slot as usize);
-                Self::fromPooled(*pool, *slot, *ptr)
+            EvtInner::Pooled { pool, slot } => {
+                pool.share(*slot);
+                Self::fromPooled(*pool, *slot)
             }
         }
     }
@@ -96,8 +90,8 @@ where
     E: Send + Sync + 'static,
 {
     fn drop(&mut self) {
-        if let EvtInner::Pooled { pool, slot, .. } = &self.inner {
-            pool.recycle(*slot as usize);
+        if let EvtInner::Pooled { pool, slot } = &self.inner {
+            pool.recycle(*slot);
         }
     }
 }
