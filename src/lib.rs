@@ -1,23 +1,27 @@
 //============================================================================
 // Copyright (C) 2026 Sunny Matato
 //============================================================================
-//! no_std AO scheduler (`SST_Kernel` / `SST_Scheduler` / `SST_Bsp` /
-//! `SST_TimeEvt`).
 #![no_std]
 #![allow(non_camel_case_types, non_snake_case)]
 
-mod evt;
-mod pubsub;
-mod sst;
-mod time;
+mod sst_defer;
+mod sst_equeue;
+mod sst_evt;
+mod sst_kernel;
+mod sst_mpool;
+mod sst_pubsub;
+mod sst_task;
+mod sst_time_evt;
 
-pub use evt::{EvtRef, SST_Evt};
-pub use pubsub::SST_PubSub;
-pub use sst::{
-    MAX_PRIO, Prio, SST_Bsp, SST_EQueue, SST_EvtPool, SST_Kernel,
-    SST_Scheduler, SST_Slot, SST_Task, SST_TaskHandler, withCritical,
+pub use sst_equeue::SST_EvtQueue;
+pub use sst_evt::{EvtRef, SST_EvtSig};
+pub use sst_kernel::{SST_Bsp, SST_Kernel, withCritical};
+pub use sst_mpool::{SST_MPool, SST_MPoolBroker};
+pub use sst_pubsub::SST_PubSub;
+pub use sst_task::{
+    Prio, SST_SchedSlot, SST_Scheduler, SST_TASK_MAX, SST_Task, SST_TaskHandler, SST_TaskImpl,
 };
-pub use time::{SST_Ticker, SST_TimeEvt};
+pub use sst_time_evt::{SST_Ticker, SST_TimeEvt, SST_TimeNode, SST_TimeTick};
 
 #[cfg(test)]
 mod tests {
@@ -44,6 +48,8 @@ mod tests {
     static EVT_C: TestSig = TestSig::C;
     static EVT_D: TestSig = TestSig::D;
     static EVT_ZERO: TestSig = TestSig::Zero;
+
+    const EVT_BLOCK: usize = 16;
 
     struct TestPort;
 
@@ -75,8 +81,6 @@ mod tests {
             true
         }
 
-        /// One QV `run` pass: activate until ready-set empty, then
-        /// `idle` once (the `-> !` loop would spin here).
         fn pumpUntilIdle() {
             loop {
                 if !Self::runHighest() {
@@ -113,7 +117,7 @@ mod tests {
             });
         }
 
-        fn setPrio(_slot: &'static dyn SST_Slot, _prio: Prio) {
+        fn setPrio(_slot: &'static dyn SST_SchedSlot, _prio: Prio) {
             SETPRIO.with(|v| {
                 v.fetch_add(1, Ordering::SeqCst);
             });
@@ -131,8 +135,7 @@ mod tests {
                 if let Some(s) = c.get() {
                     s
                 } else {
-                    let s: &'static SST_Scheduler<TestPort> =
-                        leak(SST_Scheduler::new());
+                    let s: &'static SST_Scheduler<TestPort> = leak(SST_Scheduler::new());
                     c.set(Some(s));
                     s
                 }
@@ -176,7 +179,7 @@ mod tests {
     }
 
     impl SST_TaskHandler for RecHandler {
-        type Evt = TestSig;
+        type Event = TestSig;
 
         fn init(&mut self, ie: Option<&TestSig>) {
             self.rec.inited.store(ie.is_some(), Ordering::SeqCst);
@@ -187,13 +190,12 @@ mod tests {
         }
     }
 
-    fn recAo() -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, 4>)
-    {
+    fn recAo() -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, 4>) {
         recAoWith::<4>()
     }
 
-    fn recAoWith<const Q: usize>()
-    -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, Q>) {
+    fn recAoWith<const Q: usize>() -> (&'static RecLog, &'static SST_Task<RecHandler, TestPort, Q>)
+    {
         let rec = leak(RecLog::new());
         let task = leak(SST_Task::<_, TestPort, Q>::new(RecHandler { rec }));
         (rec, task)
@@ -215,13 +217,13 @@ mod tests {
     }
 
     impl SST_TaskHandler for NestHandler {
-        type Evt = TestSig;
+        type Event = TestSig;
 
         fn init(&mut self, _ie: Option<&TestSig>) {}
 
         fn dispatch(&mut self, _e: &TestSig) {
             self.log.log.lock().expect("log").push("low");
-            TestPort::scheduler().post(self.high, EvtRef::fromStatic(&EVT_A));
+            self.high.post(EvtRef::fromStatic(&EVT_A));
             self.log.log.lock().expect("log").push("low-after");
         }
     }
@@ -265,7 +267,7 @@ mod tests {
         sched.start(task, 2, Some(&EVT_A));
         assert!(rec.inited.load(Ordering::SeqCst));
 
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         assert_eq!(pendCount(), 1);
         assert_eq!(takeCount(), 0);
         assert!(rec.isEmpty());
@@ -276,12 +278,30 @@ mod tests {
     }
 
     #[test]
+    fn priorityUsesLowByteAndPreservesHighBits() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAo();
+        sched.start(task, 0x0102, None);
+        assert_eq!(task.prio(), 0x0102);
+        assert_eq!(sched.getQueueUse(2), 0);
+        assert_eq!(sched.getQueueUse(0x0102), 0);
+        task.post(EvtRef::fromStatic(&EVT_A));
+        assert_eq!(sched.getQueueUse(2), 1);
+        assert_eq!(sched.readySet(), 1u32 << 1);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+        sched.unregister(task);
+        assert_eq!(task.prio(), 0);
+    }
+
+    #[test]
     fn waitOnPostedDoesNotTake() {
         resetPort();
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         sched.wait(task);
         assert_eq!(takeCount(), 0);
         assert_eq!(pendCount(), 1);
@@ -297,8 +317,8 @@ mod tests {
 
         sched.start(low, 1, None);
         sched.start(high, 3, None);
-        sched.post(low, EvtRef::fromStatic(&EVT_A));
-        sched.post(high, EvtRef::fromStatic(&EVT_A));
+        low.post(EvtRef::fromStatic(&EVT_A));
+        high.post(EvtRef::fromStatic(&EVT_A));
         assert_eq!(pendCount(), 2);
         assert!(lowRec.isEmpty());
         assert!(highRec.isEmpty());
@@ -326,7 +346,7 @@ mod tests {
 
         sched.start(high, 3, None);
         sched.start(low, 1, None);
-        sched.post(low, EvtRef::fromStatic(&EVT_A));
+        low.post(EvtRef::fromStatic(&EVT_A));
         sched.activate(low);
         assert_eq!(nestLog.snapshot(), ["low", "low-after"]);
         assert!(highRec.isEmpty());
@@ -349,12 +369,12 @@ mod tests {
     #[should_panic(expected = "post before start")]
     fn postBeforeStartRejected() {
         let (_rec, task) = recAo();
-        TestPort::scheduler().post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
     }
 
     #[test]
     fn poolDropReusesSlot() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let e = pool.alloc(TestSig::A);
         drop(e);
         let e2 = pool.alloc(TestSig::A);
@@ -365,7 +385,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "event pool empty")]
     fn poolEmptyPanics() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let _e1 = pool.alloc(TestSig::A);
         let _e2 = pool.alloc(TestSig::A);
     }
@@ -373,7 +393,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "event pool empty")]
     fn poolEmptyWhileTwoLivePanics() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 2>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 2>::new());
         let a = pool.alloc(TestSig::A);
         let b = pool.alloc(TestSig::A);
         assert_eq!(*a.asEvt(), TestSig::A);
@@ -384,11 +404,11 @@ mod tests {
     #[test]
     fn pooledPostActivateDispatches() {
         resetPort();
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        sched.post(task, pool.alloc(TestSig::A));
+        task.post(pool.alloc(TestSig::A));
         sched.activate(task);
         assert_eq!(rec.snapshot(), [TestSig::A]);
         let e = pool.alloc(TestSig::A);
@@ -402,12 +422,10 @@ mod tests {
             setPrioAtInit: &'static AtomicU32,
         }
         impl SST_TaskHandler for InitOrder {
-            type Evt = TestSig;
+            type Event = TestSig;
             fn init(&mut self, _ie: Option<&TestSig>) {
-                self.setPrioAtInit.store(
-                    SETPRIO.with(|v| v.load(Ordering::SeqCst)),
-                    Ordering::SeqCst,
-                );
+                self.setPrioAtInit
+                    .store(SETPRIO.with(|v| v.load(Ordering::SeqCst)), Ordering::SeqCst);
             }
             fn dispatch(&mut self, _e: &TestSig) {}
         }
@@ -425,18 +443,15 @@ mod tests {
         resetPort();
         struct SelfAct {
             rec: &'static RecLog,
-            me: &'static Mutex<
-                Option<&'static SST_Task<SelfAct, TestPort, 4>>,
-            >,
+            me: &'static Mutex<Option<&'static SST_Task<SelfAct, TestPort, 4>>>,
         }
         impl SST_TaskHandler for SelfAct {
-            type Evt = TestSig;
+            type Event = TestSig;
             fn init(&mut self, _ie: Option<&TestSig>) {}
             fn dispatch(&mut self, e: &TestSig) {
                 self.rec.log.lock().expect("log").push(*e);
                 if let Some(me) = *self.me.lock().expect("me") {
-                    TestPort::scheduler()
-                        .post(me, EvtRef::fromStatic(&EVT_A));
+                    me.post(EvtRef::fromStatic(&EVT_A));
                     TestPort::scheduler().activate(me);
                 }
             }
@@ -447,7 +462,7 @@ mod tests {
         *me.lock().expect("me") = Some(task);
         let sched = TestPort::scheduler();
         sched.start(task, 1, None);
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         sched.activate(task);
         assert_eq!(rec.snapshot(), [TestSig::A]);
         sched.activate(task);
@@ -473,7 +488,7 @@ mod tests {
             boom: AtomicBool,
         }
         impl SST_TaskHandler for Boom {
-            type Evt = TestSig;
+            type Event = TestSig;
             fn init(&mut self, _ie: Option<&TestSig>) {}
             fn dispatch(&mut self, e: &TestSig) {
                 if self.boom.swap(false, Ordering::SeqCst) {
@@ -489,8 +504,8 @@ mod tests {
         }));
         let sched = TestPort::scheduler();
         sched.start(task, 1, None);
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         let first = catch_unwind(AssertUnwindSafe(|| sched.activate(task)));
         assert!(first.is_err());
         sched.activate(task);
@@ -518,8 +533,8 @@ mod tests {
         let (highRec, high) = recAo();
         sched.start(low, 7, None);
         sched.start(high, 8, None);
-        sched.post(low, EvtRef::fromStatic(&EVT_A));
-        sched.post(high, EvtRef::fromStatic(&EVT_A));
+        low.post(EvtRef::fromStatic(&EVT_A));
+        high.post(EvtRef::fromStatic(&EVT_A));
         TestPort::pumpUntilIdle();
         assert_eq!(highRec.snapshot(), [TestSig::A]);
         assert_eq!(lowRec.snapshot(), [TestSig::A]);
@@ -531,7 +546,7 @@ mod tests {
 
     struct QxkState {
         crit: Mutex<()>,
-        cvars: [Condvar; MAX_PRIO],
+        cvars: [Condvar; SST_TASK_MAX],
         sched: SST_Scheduler<QxkPort>,
         inTake: AtomicU32,
     }
@@ -544,7 +559,7 @@ mod tests {
         if g.is_none() {
             *g = Some(leak(QxkState {
                 crit: Mutex::new(()),
-                cvars: [const { Condvar::new() }; MAX_PRIO],
+                cvars: [const { Condvar::new() }; SST_TASK_MAX],
                 sched: SST_Scheduler::new(),
                 inTake: AtomicU32::new(0),
             }));
@@ -560,12 +575,12 @@ mod tests {
         }
 
         fn pend(prio: Prio, _cs: &Self::CritGuard) {
-            qxkState().cvars[(prio as usize) - 1].notify_one();
+            qxkState().cvars[((prio & 0xFF) as usize) - 1].notify_one();
         }
 
         fn take(prio: Prio, cs: Self::CritGuard) -> Self::CritGuard {
             qxkState().inTake.fetch_add(1, Ordering::SeqCst);
-            qxkState().cvars[(prio as usize) - 1]
+            qxkState().cvars[((prio & 0xFF) as usize) - 1]
                 .wait(cs)
                 .expect("qxk cvar")
         }
@@ -576,7 +591,7 @@ mod tests {
             &qxkState().sched
         }
 
-        fn setPrio(slot: &'static dyn SST_Slot, _prio: Prio) {
+        fn setPrio(slot: &'static dyn SST_SchedSlot, _prio: Prio) {
             std::thread::spawn(move || {
                 loop {
                     slot.wait();
@@ -614,7 +629,7 @@ mod tests {
             "QXK wait did not enter take",
         );
         assert!(rec.isEmpty());
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         waitUntil(
             || rec.snapshot() == [TestSig::A],
             "QXK activate did not dispatch",
@@ -623,7 +638,7 @@ mod tests {
             || qxkState().inTake.load(Ordering::SeqCst) >= 2,
             "QXK did not block again after RTC",
         );
-        sched.post(task, EvtRef::fromStatic(&EVT_A));
+        task.post(EvtRef::fromStatic(&EVT_A));
         waitUntil(
             || rec.snapshot() == [TestSig::A, TestSig::A],
             "QXK second activate did not dispatch",
@@ -634,7 +649,7 @@ mod tests {
         );
     }
 
-    impl SST_Evt for TestSig {
+    impl SST_EvtSig for TestSig {
         fn sig(&self) -> u16 {
             match self {
                 TestSig::A => 1,
@@ -648,7 +663,7 @@ mod tests {
 
     #[test]
     fn clonePooledSharesSlotUntilLastDrop() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let a = pool.alloc(TestSig::A);
         let b = a.clone();
         assert_eq!(*a.asEvt(), TestSig::A);
@@ -662,23 +677,73 @@ mod tests {
     }
 
     #[test]
+    fn rawPoolSharesStorageAcrossEventTypes() {
+        struct AltEvt {
+            value: u32,
+        }
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 2>::new());
+        let a = pool.alloc(TestSig::A);
+        let b = pool.alloc(AltEvt { value: 7 });
+        assert_eq!(*a.asEvt(), TestSig::A);
+        assert_eq!(b.asEvt().value, 7);
+        assert_eq!(pool.getUse(), 2);
+        drop(a);
+        let c = pool.alloc(TestSig::B);
+        assert_eq!(*c.asEvt(), TestSig::B);
+        drop(b);
+        drop(c);
+        assert_eq!(pool.getUse(), 0);
+    }
+
+    #[test]
+    fn sameEventTypeFromDifferentPoolsIsIndependent() {
+        let p1 = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
+        let p2 = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
+        let a = p1.alloc(TestSig::A);
+        let b = p2.alloc(TestSig::B);
+        assert_eq!(*a.asEvt(), TestSig::A);
+        assert_eq!(*b.asEvt(), TestSig::B);
+        assert_eq!(p1.getUse(), 1);
+        assert_eq!(p2.getUse(), 1);
+        drop(a);
+        assert_eq!(p1.getUse(), 0);
+        assert_eq!(p2.getUse(), 1);
+        drop(b);
+        assert_eq!(p2.getUse(), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn poolRejectsOversizedEvent() {
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
+        let _ = pool.alloc([0u8; EVT_BLOCK + 1]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn poolRejectsOverAlignedEvent() {
+        #[repr(align(32))]
+        struct OverAligned;
+        let pool = leak(SST_MPool::<TestPort, 32, 1>::new());
+        let _ = pool.alloc(OverAligned);
+    }
+
+    #[test]
     fn poolRecyclesValueInPlace() {
         struct DropEvt {
             drops: &'static AtomicU32,
-            pool: &'static SST_EvtPool<DropEvt, TestPort, 1>,
+            pool: &'static SST_MPool<TestPort, EVT_BLOCK, 1>,
         }
 
         impl Drop for DropEvt {
             fn drop(&mut self) {
                 self.drops.fetch_add(1, Ordering::SeqCst);
-                // The slot is still occupied while its value is dropping.
                 assert_eq!(self.pool.getUse(), 1);
             }
         }
 
         let drops: &'static AtomicU32 = leak(AtomicU32::new(0));
-        let pool: &'static SST_EvtPool<DropEvt, TestPort, 1> =
-            leak(SST_EvtPool::new());
+        let pool: &'static SST_MPool<TestPort, EVT_BLOCK, 1> = leak(SST_MPool::new());
         let e = pool.alloc(DropEvt { drops, pool });
         assert_eq!(pool.getUse(), 1);
         drop(e);
@@ -692,9 +757,77 @@ mod tests {
     }
 
     #[test]
+    fn poolSelectsSmallestFittingBlock() {
+        let pools: &'static SST_MPoolBroker<TestPort, 2> = leak(SST_MPoolBroker::new());
+        let small = leak(SST_MPool::<TestPort, 8, 2>::new());
+        let large = leak(SST_MPool::<TestPort, 32, 2>::new());
+        pools.register(small);
+        pools.register(large);
+        let tiny = pools.alloc([1u8; 4]);
+        assert_eq!(small.getUse(), 1);
+        assert_eq!(large.getUse(), 0);
+        let big = pools.alloc([2u8; 24]);
+        assert_eq!(small.getUse(), 1);
+        assert_eq!(large.getUse(), 1);
+        assert_eq!(*tiny.asEvt(), [1u8; 4]);
+        assert_eq!(*big.asEvt(), [2u8; 24]);
+        drop(tiny);
+        drop(big);
+        assert_eq!(small.getUse(), 0);
+        assert_eq!(large.getUse(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "no event pool fits")]
+    fn poolPanicsWhenNoBlockFits() {
+        let pools: &'static SST_MPoolBroker<TestPort, 1> = leak(SST_MPoolBroker::new());
+        let pool = leak(SST_MPool::<TestPort, 8, 1>::new());
+        pools.register(pool);
+        let _ = pools.alloc([0u8; 16]);
+    }
+
+    #[test]
+    #[should_panic(expected = "event pools must be registered in increasing block size")]
+    fn poolRejectsNonIncreasingRegistration() {
+        let pools: &'static SST_MPoolBroker<TestPort, 2> = leak(SST_MPoolBroker::new());
+        let first = leak(SST_MPool::<TestPort, 16, 1>::new());
+        let second = leak(SST_MPool::<TestPort, 8, 1>::new());
+        pools.register(first);
+        pools.register(second);
+    }
+
+    #[test]
+    fn poolPanicsOnExhaustedSelectedBlockWithoutOverflow() {
+        let pools: &'static SST_MPoolBroker<TestPort, 2> = leak(SST_MPoolBroker::new());
+        let small = leak(SST_MPool::<TestPort, 8, 1>::new());
+        let large = leak(SST_MPool::<TestPort, 32, 1>::new());
+        pools.register(small);
+        pools.register(large);
+        let held = pools.alloc([3u8; 4]);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = pools.alloc([4u8; 4]);
+        }));
+        let payload = res.expect_err("small pool exhaustion must panic");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<std::string::String>()
+                    .map(|s| s.as_str())
+            })
+            .unwrap_or("");
+        assert!(msg.contains("event pool empty"));
+        assert_eq!(small.getUse(), 1);
+        assert_eq!(large.getUse(), 0);
+        drop(held);
+        assert_eq!(small.getUse(), 0);
+    }
+
+    #[test]
     fn newThenPublishDeliversAndReclaims() {
         resetPort();
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         let sched = TestPort::scheduler();
         let (lowRec, low) = recAo();
@@ -716,7 +849,7 @@ mod tests {
 
     #[test]
     fn publishNoSubscribersRecycles() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         pubsub.publish(pool.alloc(TestSig::A));
         let e2 = pool.alloc(TestSig::A);
@@ -726,7 +859,7 @@ mod tests {
     #[test]
     fn unsubscribeStopsDelivery() {
         resetPort();
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
@@ -746,10 +879,10 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.arm(2, 0);
+        te.ctor(&EVT_A, task);
+        te.arm(ticker, 2, 0);
         ticker.tick();
         assert!(rec.isEmpty());
         ticker.tick();
@@ -766,10 +899,10 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.arm(1, 1);
+        te.ctor(&EVT_A, task);
+        te.arm(ticker, 1, 1);
         ticker.tick();
         sched.activate(task);
         ticker.tick();
@@ -783,10 +916,10 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.arm(1, 0);
+        te.ctor(&EVT_A, task);
+        te.arm(ticker, 1, 0);
         assert!(te.disarm());
         ticker.tick();
         assert_eq!(sched.readySet(), 0);
@@ -794,13 +927,48 @@ mod tests {
     }
 
     #[test]
+    fn oneTickerServesDifferentEventTypes() {
+        resetPort();
+        struct OtherEvt(u32);
+        struct OtherHandler {
+            seen: &'static AtomicU32,
+        }
+        impl SST_TaskHandler for OtherHandler {
+            type Event = OtherEvt;
+            fn init(&mut self, _ie: Option<&OtherEvt>) {}
+            fn dispatch(&mut self, e: &OtherEvt) {
+                self.seen.store(e.0, Ordering::SeqCst);
+            }
+        }
+        static OTHER_EVT: OtherEvt = OtherEvt(9);
+        let sched = TestPort::scheduler();
+        let (rec, taskA) = recAo();
+        let seen = leak(AtomicU32::new(0));
+        let taskB = leak(SST_Task::<_, TestPort, 2>::new(OtherHandler { seen }));
+        sched.start(taskA, 1, None);
+        sched.start(taskB, 2, None);
+        let ticker = leak(SST_Ticker::<TestPort>::new());
+        let teA = leak(SST_TimeEvt::<TestSig, TestPort>::new());
+        let teB = leak(SST_TimeEvt::<OtherEvt, TestPort>::new());
+        teA.ctor(&EVT_A, taskA);
+        teB.ctor(&OTHER_EVT, taskB);
+        teA.arm(ticker, 1, 0);
+        teB.arm(ticker, 1, 0);
+        ticker.tick();
+        sched.activate(taskB);
+        sched.activate(taskA);
+        assert_eq!(seen.load(Ordering::SeqCst), 9);
+        assert_eq!(rec.snapshot(), [TestSig::A]);
+    }
+
+    #[test]
     fn evtPoolWatermarksAndStickyMin() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 2>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 2>::new());
         assert_eq!(pool.getUse(), 0);
         assert_eq!(pool.getFree(), 2);
         assert_eq!(pool.getMin(), 2);
-        assert_eq!(pool.getBlockSize(), std::mem::size_of::<TestSig>());
-        assert_eq!(pool.getMaxBlockSize(), std::mem::size_of::<TestSig>());
+        assert_eq!(pool.getBlockSize(), EVT_BLOCK);
+        assert_eq!(pool.getMaxBlockSize(), EVT_BLOCK);
 
         let a = pool.alloc(TestSig::A);
         assert_eq!(pool.getUse(), 1);
@@ -820,7 +988,7 @@ mod tests {
 
     #[test]
     fn staticEventIsNeverRecycled() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let e = EvtRef::fromStatic(&EVT_A);
         assert_eq!(*e.asEvt(), TestSig::A);
         assert_eq!(pool.getUse(), 0);
@@ -836,13 +1004,13 @@ mod tests {
         let (rec, task) = recAoWith::<2>();
         sched.start(task, 1, None);
         assert_eq!(sched.getQueueUse(1), 0);
-        assert_eq!(sched.getQueueFree(1), 3); // Q + 1
+        assert_eq!(sched.getQueueFree(1), 3);
         assert_eq!(sched.getQueueMin(1), 3);
         assert_eq!(task.getQueueUse(), 0);
         assert_eq!(task.getQueueFree(), 3);
         assert_eq!(task.getQueueMin(), 3);
 
-        sched.post(task, EvtRef::fromStatic(&EVT_B));
+        task.post(EvtRef::fromStatic(&EVT_B));
         assert_eq!(sched.getQueueUse(1), 1);
         assert_eq!(sched.getQueueFree(1), 2);
         assert_eq!(sched.getQueueMin(1), 2);
@@ -850,7 +1018,7 @@ mod tests {
         assert_eq!(rec.snapshot(), [TestSig::B]);
         assert_eq!(sched.getQueueUse(1), 0);
         assert_eq!(sched.getQueueFree(1), 3);
-        assert_eq!(sched.getQueueMin(1), 2); // sticky
+        assert_eq!(sched.getQueueMin(1), 2);
     }
 
     #[test]
@@ -859,9 +1027,9 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAoWith::<2>();
         sched.start(task, 1, None);
-        sched.post(task, EvtRef::fromStatic(&EVT_B));
-        sched.post(task, EvtRef::fromStatic(&EVT_C));
-        sched.postLIFO(task, EvtRef::fromStatic(&EVT_D));
+        task.post(EvtRef::fromStatic(&EVT_B));
+        task.post(EvtRef::fromStatic(&EVT_C));
+        task.postLIFO(EvtRef::fromStatic(&EVT_D));
         assert_eq!(task.getQueueUse(), 3);
         sched.activate(task);
         sched.activate(task);
@@ -875,17 +1043,17 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAoWith::<2>();
         sched.start(task, 1, None);
-        sched.post(task, EvtRef::fromStatic(&EVT_B));
-        sched.post(task, EvtRef::fromStatic(&EVT_C));
-        sched.post(task, EvtRef::fromStatic(&EVT_D));
+        task.post(EvtRef::fromStatic(&EVT_B));
+        task.post(EvtRef::fromStatic(&EVT_C));
+        task.post(EvtRef::fromStatic(&EVT_D));
         assert_eq!(task.getQueueUse(), 3);
         let e = catch_unwind(AssertUnwindSafe(|| {
-            sched.post(task, EvtRef::fromStatic(&EVT_A));
+            task.post(EvtRef::fromStatic(&EVT_A));
         }));
         assert!(e.is_err());
         assert_eq!(task.getQueueUse(), 3);
         let e = catch_unwind(AssertUnwindSafe(|| {
-            sched.postLIFO(task, EvtRef::fromStatic(&EVT_A));
+            task.postLIFO(EvtRef::fromStatic(&EVT_A));
         }));
         assert!(e.is_err());
         assert_eq!(task.getQueueUse(), 3);
@@ -905,7 +1073,7 @@ mod tests {
         sched.unregister(taskA);
         assert_eq!(taskA.prio(), 0);
         let e = catch_unwind(AssertUnwindSafe(|| {
-            sched.post(taskA, EvtRef::fromStatic(&EVT_A));
+            taskA.post(EvtRef::fromStatic(&EVT_A));
         }));
         assert!(e.is_err());
         let e = catch_unwind(AssertUnwindSafe(|| {
@@ -933,39 +1101,58 @@ mod tests {
     }
 
     #[test]
-    fn equeueFifoLifoCapacityAndRingOrder() {
-        let eq = leak(SST_EQueue::<TestSig, TestPort, 2>::new());
-        assert!(eq.isEmpty());
-        assert_eq!(eq.getUse(), 0);
-        assert_eq!(eq.getFree(), 3);
-        assert_eq!(eq.getMin(), 3);
+    fn deferredQueueRecallOrderAndWrap() {
+        resetPort();
+        let sched = TestPort::scheduler();
+        let (rec, task) = recAoWith::<4>();
+        sched.start(task, 1, None);
+        let q = leak(SST_EvtQueue::<TestSig, TestPort, 2>::new());
+        let a = EvtRef::fromStatic(&EVT_A);
+        let b = EvtRef::fromStatic(&EVT_B);
+        let c = EvtRef::fromStatic(&EVT_C);
+        let d = EvtRef::fromStatic(&EVT_D);
+        assert!(task.defer(q, &a));
+        assert!(task.defer(q, &b));
+        assert!(task.defer(q, &c));
+        assert!(!task.defer(q, &d));
+        assert!(task.recall(q));
+        assert!(task.recall(q));
+        assert!(task.recall(q));
+        assert!(!task.recall(q));
+        assert_eq!(task.getQueueUse(), 3);
+        sched.activate(task);
+        sched.activate(task);
+        sched.activate(task);
+        assert_eq!(rec.snapshot(), [TestSig::C, TestSig::B, TestSig::A]);
 
-        assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_A)));
-        assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_B)));
-        assert!(eq.enLIFO(&EvtRef::fromStatic(&EVT_C)));
-        assert_eq!(eq.getUse(), 3);
-        assert_eq!(eq.getFree(), 0);
-        assert_eq!(eq.getMin(), 0);
-        assert!(!eq.enFIFO(&EvtRef::fromStatic(&EVT_D)));
-
-        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::C));
-        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::A));
-        assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::B));
-        assert!(eq.isEmpty());
-        assert!(eq.get().is_none());
-        assert_eq!(eq.getFree(), 3);
-        assert_eq!(eq.getMin(), 0);
-
-        // Wrap the ring several times while preserving FIFO order.
         for _ in 0..3 {
-            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_A)));
-            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_B)));
-            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::A));
-            assert!(eq.enFIFO(&EvtRef::fromStatic(&EVT_C)));
-            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::B));
-            assert_eq!(eq.get().map(|e| *e.asEvt()), Some(TestSig::C));
-            assert!(eq.isEmpty());
+            assert!(task.defer(q, &a));
+            assert!(task.defer(q, &b));
+            assert!(task.recall(q));
+            assert!(task.defer(q, &c));
+            assert!(task.recall(q));
+            assert!(task.recall(q));
+            sched.activate(task);
+            sched.activate(task);
+            sched.activate(task);
         }
+        assert_eq!(
+            rec.snapshot(),
+            [
+                TestSig::C,
+                TestSig::B,
+                TestSig::A,
+                TestSig::C,
+                TestSig::B,
+                TestSig::A,
+                TestSig::C,
+                TestSig::B,
+                TestSig::A,
+                TestSig::C,
+                TestSig::B,
+                TestSig::A
+            ]
+        );
     }
 
     #[test]
@@ -974,49 +1161,45 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
-        let eq = leak(SST_EQueue::<TestSig, TestPort, 2>::new());
+        let q = leak(SST_EvtQueue::<TestSig, TestPort, 2>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let e = pool.alloc(TestSig::A);
-        assert!(task.defer(eq, &e));
-        assert_eq!(eq.getUse(), 1);
+        assert!(task.defer(q, &e));
         assert_eq!(task.getQueueUse(), 0);
-        assert_eq!(pool.getUse(), 1); // same slot, shared by caller + queue
+        assert_eq!(pool.getUse(), 1);
         drop(e);
-        assert_eq!(pool.getUse(), 1); // queue owns the sole remaining handle
+        assert_eq!(pool.getUse(), 1);
 
-        assert!(task.recall(eq));
-        assert_eq!(eq.getUse(), 0);
+        assert!(task.recall(q));
         assert_eq!(task.getQueueUse(), 1);
         assert_eq!(pool.getUse(), 1);
         sched.activate(task);
         assert_eq!(rec.snapshot(), [TestSig::A]);
         assert_eq!(pool.getUse(), 0);
-        assert!(!task.recall(eq));
+        assert!(!task.recall(q));
     }
 
     #[test]
     fn deferFullAndFlushDeferredRecycles() {
         resetPort();
         let sched = TestPort::scheduler();
-        let (rec, task) = recAo();
+        let (rec, task) = recAoWith::<4>();
         sched.start(task, 1, None);
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 4>::new());
-        let eq = leak(SST_EQueue::<TestSig, TestPort, 1>::new()); // capacity 2
+        let q = leak(SST_EvtQueue::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 4>::new());
         let e1 = pool.alloc(TestSig::A);
         let e2 = pool.alloc(TestSig::B);
         let e3 = pool.alloc(TestSig::C);
-        assert!(task.defer(eq, &e1));
-        assert!(task.defer(eq, &e2));
-        assert!(!task.defer(eq, &e3)); // full returns false
+        assert!(task.defer(q, &e1));
+        assert!(task.defer(q, &e2));
+        assert!(!task.defer(q, &e3));
         drop(e1);
         drop(e2);
         drop(e3);
-        assert_eq!(eq.getUse(), 2);
         assert_eq!(pool.getUse(), 2);
-        assert_eq!(task.flushDeferred(eq, 5), 2);
-        assert_eq!(eq.getUse(), 0);
+        assert_eq!(task.flushDeferred(q, 5), 2);
         assert_eq!(pool.getUse(), 0);
-        assert_eq!(task.flushDeferred(eq, 5), 0);
+        assert_eq!(task.flushDeferred(q, 5), 0);
         assert!(rec.isEmpty());
     }
 
@@ -1026,10 +1209,10 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.arm(1, 2); // periodic, reload to 2 ticks
+        te.ctor(&EVT_A, task);
+        te.arm(ticker, 1, 2);
         ticker.tick();
         assert_eq!(task.getQueueUse(), 1);
         sched.activate(task);
@@ -1043,9 +1226,9 @@ mod tests {
         assert_eq!(rec.snapshot(), [TestSig::A, TestSig::A]);
 
         assert!(te.disarm());
-        ticker.tick(); // late tick unlinks the disarmed event
+        ticker.tick();
         assert_eq!(task.getQueueUse(), 0);
-        te.arm(1, 0); // relink after the unlinking tick
+        te.arm(ticker, 1, 0);
         ticker.tick();
         assert_eq!(task.getQueueUse(), 1);
         sched.activate(task);
@@ -1059,10 +1242,10 @@ mod tests {
         let sched = TestPort::scheduler();
         let (rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_ZERO, task);
-        te.arm(1, 0);
+        te.ctor(&EVT_ZERO, task);
+        te.arm(ticker, 1, 0);
         ticker.tick();
         sched.activate(task);
         assert_eq!(rec.snapshot(), [TestSig::Zero]);
@@ -1071,15 +1254,17 @@ mod tests {
     #[test]
     #[should_panic(expected = "time evt arm ctr == 0")]
     fn timeEvtArmRejectsZeroCtr() {
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
-        te.arm(0, 0);
+        te.arm(ticker, 0, 0);
     }
 
     #[test]
     #[should_panic(expected = "time evt before ctor")]
     fn timeEvtArmBeforeCtorPanics() {
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
-        te.arm(1, 0);
+        te.arm(ticker, 1, 0);
     }
 
     #[test]
@@ -1089,11 +1274,11 @@ mod tests {
         let sched = TestPort::scheduler();
         let (_rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
+        let ticker = leak(SST_Ticker::<TestPort>::new());
         let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.arm(1, 0);
-        te.arm(1, 0);
+        te.ctor(&EVT_A, task);
+        te.arm(ticker, 1, 0);
+        te.arm(ticker, 1, 0);
     }
 
     #[test]
@@ -1103,10 +1288,9 @@ mod tests {
         let sched = TestPort::scheduler();
         let (_rec, task) = recAo();
         sched.start(task, 1, None);
-        let ticker = leak(SST_Ticker::<TestSig, TestPort>::new());
-        let te = leak(SST_TimeEvt::new());
-        te.ctor(ticker, &EVT_A, task);
-        te.ctor(ticker, &EVT_A, task);
+        let te = leak(SST_TimeEvt::<TestSig, TestPort>::new());
+        te.ctor(&EVT_A, task);
+        te.ctor(&EVT_A, task);
     }
 
     #[test]
@@ -1135,7 +1319,7 @@ mod tests {
     fn pubsubDeliversHighestPriorityFirstAndHoldsPoolSlot() {
         resetPort();
         let sched = TestPort::scheduler();
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         let (lowRec, low) = recAo();
         let (highRec, high) = recAo();
@@ -1160,7 +1344,7 @@ mod tests {
     fn pubsubDuplicateSubscribeAndUnsubscribeAreIdempotent() {
         resetPort();
         let sched = TestPort::scheduler();
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         let (rec, task) = recAo();
         sched.start(task, 1, None);
@@ -1181,7 +1365,7 @@ mod tests {
 
     #[test]
     fn pubsubPublishWithNoSubscribersRecycles() {
-        let pool = leak(SST_EvtPool::<TestSig, TestPort, 1>::new());
+        let pool = leak(SST_MPool::<TestPort, EVT_BLOCK, 1>::new());
         let pubsub = leak(SST_PubSub::<TestSig, TestPort, 4>::new());
         pubsub.publish(pool.alloc(TestSig::A));
         assert_eq!(pool.getUse(), 0);
@@ -1204,7 +1388,7 @@ mod tests {
 
     struct LifeHandler;
     impl SST_TaskHandler for LifeHandler {
-        type Evt = TestSig;
+        type Event = TestSig;
         fn init(&mut self, _ie: Option<&TestSig>) {
             LIFE_ORDER.lock().expect("order").push("taskInit");
         }
@@ -1229,7 +1413,7 @@ mod tests {
             static SCHED: SST_Scheduler<LifePort> = SST_Scheduler::new();
             &SCHED
         }
-        fn setPrio(_slot: &'static dyn SST_Slot, _prio: Prio) {
+        fn setPrio(_slot: &'static dyn SST_SchedSlot, _prio: Prio) {
             LIFE_ORDER.lock().expect("order").push("setPrio");
         }
         fn start() {

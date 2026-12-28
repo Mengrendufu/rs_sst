@@ -31,8 +31,7 @@ fn BSP_ticker_() {
     let period = Duration::from_millis(1000 / u64::from(BSP_TICKS_PER_SEC));
     loop {
         thread::sleep(period);
-        let tick =
-            BSP_timeTick_.lock().expect("timeTick").expect("time tick");
+        let tick = BSP_timeTick_.lock().expect("timeTick").expect("time tick");
         tick();
     }
 }

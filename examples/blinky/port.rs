@@ -9,13 +9,12 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 
 use crate::bsp::StdBsp;
-use rs_sst::{MAX_PRIO, Prio, SST_Bsp, SST_Kernel, SST_Scheduler, SST_Slot};
+use rs_sst::{Prio, SST_Bsp, SST_Kernel, SST_SchedSlot, SST_Scheduler, SST_TASK_MAX};
 
 pub struct StdPort;
 
 static StdPort_crit_: Mutex<()> = Mutex::new(());
-static StdPort_cvars_: [Condvar; MAX_PRIO] =
-    [const { Condvar::new() }; MAX_PRIO];
+static StdPort_cvars_: [Condvar; SST_TASK_MAX] = [const { Condvar::new() }; SST_TASK_MAX];
 static StdPort_sched_: SST_Scheduler<StdPort> = SST_Scheduler::new();
 
 impl SST_Kernel for StdPort {
@@ -28,12 +27,12 @@ impl SST_Kernel for StdPort {
     }
 
     fn pend(prio: Prio, _cs: &Self::CritGuard) {
-        let i = (prio as usize) - 1;
+        let i = ((prio & 0xFF) as usize) - 1;
         StdPort_cvars_[i].notify_one();
     }
 
     fn take(prio: Prio, cs: Self::CritGuard) -> Self::CritGuard {
-        let i = (prio as usize) - 1;
+        let i = ((prio & 0xFF) as usize) - 1;
         StdPort_cvars_[i].wait(cs).expect("cvar")
     }
 
@@ -45,7 +44,7 @@ impl SST_Kernel for StdPort {
         &StdPort_sched_
     }
 
-    fn setPrio(slot: &'static dyn SST_Slot, _prio: Prio) {
+    fn setPrio(slot: &'static dyn SST_SchedSlot, _prio: Prio) {
         thread::spawn(move || {
             loop {
                 slot.wait();
